@@ -18,4 +18,4 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
-            bash ~/AcrelGatewayThingsboardBridge/deploy.sh
+            bash /opt/AcrelGatewayThingsboardBridge/deploy.sh
