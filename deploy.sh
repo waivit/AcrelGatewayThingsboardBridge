@@ -3,14 +3,14 @@
 
 set -e
 
-DEPLOY_DIR="$HOME/AcrelGatewayThingsboardBridge"
+DEPLOY_DIR="/opt/AcrelGatewayThingsboardBridge"
 LOG_FILE="$DEPLOY_DIR/app.log"
 PID_FILE="$DEPLOY_DIR/bridge.pid"
 PYTHON="$DEPLOY_DIR/.venv/bin/python"
 
 echo "[deploy] Pulling latest code..."
 cd "$DEPLOY_DIR"
-git pull origin main
+git pull origin master
 
 # Install/update dependencies if requirements.txt exists
 if [ -f requirements.txt ]; then
