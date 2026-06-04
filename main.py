@@ -27,6 +27,7 @@ import asyncio
 import binascii
 import json
 import logging
+import logging.handlers
 import struct
 import sys
 from datetime import datetime
@@ -46,7 +47,9 @@ def setup_logging(log_file: str | None = None) -> None:
     console.setFormatter(logging.Formatter(LOG_FORMAT))
     logger.addHandler(console)
     if log_file:
-        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh = logging.handlers.RotatingFileHandler(
+            log_file, maxBytes=20 * 1024 * 1024, backupCount=1, encoding="utf-8"
+        )
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(logging.Formatter(LOG_FORMAT))
         logger.addHandler(fh)
