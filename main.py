@@ -19,6 +19,11 @@ Arguments:
     --tb-port   ThingsBoard MQTT port (default: 1883)
     --tb-token  ThingsBoard device access token [REQUIRED]
     --log       Optional log file path
+
+Telemetry volume control (see TelemetryFilter):
+    --min-interval    Min seconds between publishes per meter (default: 30)
+    --heartbeat       Force a full resend every N seconds (default: 900)
+    --deadband-scale  Multiplier on all deadband thresholds (default: 1.0)
 """
 from __future__ import annotations
 
@@ -30,6 +35,7 @@ import logging
 import logging.handlers
 import struct
 import sys
+import time
 from datetime import datetime
 
 # ---------------------------------------------------------------------------
@@ -358,11 +364,18 @@ METER_DATA_FIELDS = [
 ]
 
 
-def acrel_data_to_tb(data: dict) -> dict:
+def acrel_data_to_tb(data: dict) -> tuple[str, dict]:
     """
     Convert Acrel /data/ payload to ThingsBoard telemetry flat dict.
     Keys are prefixed with meterName to support multi-meter gateways.
     e.g. DTSD1352-1_Va, DTSD1352-1_Wt, DTSD1352-1_PAEt
+
+    Returns (prefix, telemetry) -- the prefix is the per-meter key the
+    TelemetryFilter uses to keep its state separate for each meter.
+
+    The Acrel 'time' field is deliberately not forwarded: it changes on every
+    single message, so it would defeat change detection, and ThingsBoard
+    already stamps every datapoint with its own timestamp.
     """
     meter_name = data.get("meterName", data.get("meterSN", "meter"))
     # Sanitize name for TB key (no spaces, no special chars)
@@ -373,13 +386,127 @@ def acrel_data_to_tb(data: dict) -> dict:
         f"{prefix}_meterSN":     data.get("meterSN"),
         f"{prefix}_meterStatus": data.get("meterStatus"),
         f"{prefix}_ch":          data.get("ch"),
-        f"{prefix}_time":        data.get("time"),
     }
     for field in METER_DATA_FIELDS:
         if field in data:
             tb[f"{prefix}_{field}"] = data[field]
 
-    return {k: v for k, v in tb.items() if v is not None}
+    return prefix, {k: v for k, v in tb.items() if v is not None}
+
+
+# ---------------------------------------------------------------------------
+# Telemetry volume filter
+# ---------------------------------------------------------------------------
+
+# Per-field deadband: field -> (relative fraction, absolute floor).
+# A value is considered changed when |new - old| >= max(abs_floor, rel * |old|).
+# The absolute floor matters most near zero load, where a pure percentage
+# threshold becomes so sensitive that it fires on every reading.
+_V_BAND    = (0.005, 1.0)    # voltages: already steady, 0.5% / 1 V
+_I_BAND    = (0.02,  0.1)    # currents: swing with load, 2% / 0.1 A
+_P_BAND    = (0.02,  0.05)   # power (W / var / VA): 2% / 0.05
+_PF_BAND   = (0.0,   0.01)   # power factor lives in -1..1, absolute only
+_FREQ_BAND = (0.0,   0.02)   # frequency: absolute only
+_E_BAND    = (0.0,   0.1)    # energy totals feed billing -- keep it tight
+
+FIELD_THRESHOLDS: dict[str, tuple[float, float]] = {
+    **{f: _V_BAND    for f in ("Va", "Vb", "Vc", "Vab", "Vbc", "Vca")},
+    **{f: _I_BAND    for f in ("Ia", "Ib", "Ic")},
+    **{f: _P_BAND    for f in ("Wa", "Wb", "Wc", "Wt",
+                               "varA", "varB", "varC", "Vart",
+                               "VAa", "VAb", "VAc", "VAt")},
+    **{f: _PF_BAND   for f in ("PFa", "PFb", "PFc", "PFt")},
+    **{f: _E_BAND    for f in ("PAEt", "NAEt", "PREt", "NREt")},
+    "Freq": _FREQ_BAND,
+}
+
+
+class TelemetryFilter:
+    """
+    Cuts down what actually reaches ThingsBoard, in three stages:
+
+      1. min_interval -- never publish more than once per N seconds per meter
+      2. deadband     -- forward only the fields whose value really moved
+      3. heartbeat    -- force a full resend every N seconds so nothing goes
+                         stale on the dashboard
+
+    A change of meterStatus bypasses stage 1: it signals a meter dropping out
+    or faulting, which must not sit in a throttle window.
+
+    One instance per gateway connection (state is per meter prefix inside it).
+    """
+
+    # Non-numeric fields: compared for exact inequality rather than deadband.
+    # gwSN / meterSN / ch are constants, so they end up being sent once per
+    # connection plus on each heartbeat instead of on every single message.
+    STATUS_SUFFIX = "_meterStatus"
+
+    def __init__(self, min_interval: float = 30.0,
+                 heartbeat: float = 900.0,
+                 scale: float = 1.0) -> None:
+        self.min_interval = max(0.0, min_interval)
+        self.heartbeat = max(0.0, heartbeat)
+        self.scale = max(0.0, scale)
+        # Last value actually PUBLISHED per meter -- not merely received.
+        self._last_sent: dict[str, dict] = {}
+        # monotonic(), never wall clock: an NTP step backwards would otherwise
+        # wedge the throttle for as long as the jump.
+        self._last_publish: dict[str, float] = {}
+
+    def _changed(self, key: str, old, new) -> bool:
+        if self.scale == 0.0:
+            return True
+        # Strip the meter prefix to look the field up (e.g. DTSD1352-1_Va -> Va)
+        field = key.rsplit("_", 1)[-1]
+        band = FIELD_THRESHOLDS.get(field)
+        if band is None:
+            return old != new
+        try:
+            old_f = float(old)
+            new_f = float(new)
+        except (TypeError, ValueError):
+            return old != new
+        rel, floor = band
+        threshold = max(floor, rel * abs(old_f)) * self.scale
+        return abs(new_f - old_f) >= threshold
+
+    def filter(self, prefix: str, payload: dict) -> dict:
+        """Return the subset of `payload` worth publishing ({} = publish nothing)."""
+        now = time.monotonic()
+        last = self._last_sent.get(prefix)
+
+        # First message for this meter: send everything, establish the baseline.
+        if last is None:
+            self._last_sent[prefix] = dict(payload)
+            self._last_publish[prefix] = now
+            return dict(payload)
+
+        # Heartbeat: periodic full snapshot so no key can go stale forever.
+        since_publish = now - self._last_publish.get(prefix, now)
+        if self.heartbeat and since_publish >= self.heartbeat:
+            last.update(payload)
+            self._last_publish[prefix] = now
+            logger.debug(f"[FILTER] {prefix}: heartbeat, full resend")
+            return dict(payload)
+
+        status_key = f"{prefix}{self.STATUS_SUFFIX}"
+        status_changed = (status_key in payload
+                          and payload[status_key] != last.get(status_key))
+
+        # Throttle -- skipped when the meter status itself changed.
+        if self.min_interval and since_publish < self.min_interval and not status_changed:
+            return {}
+
+        kept = {k: v for k, v in payload.items() if self._changed(k, last.get(k), v)}
+        if not kept:
+            return {}
+
+        # Only the fields we actually send become the new baseline. Updating it
+        # from every received value would let a slow drift creep past the
+        # deadband one sub-threshold step at a time and never be reported.
+        last.update(kept)
+        self._last_publish[prefix] = now
+        return kept
 
 
 # ---------------------------------------------------------------------------
@@ -387,9 +514,15 @@ def acrel_data_to_tb(data: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 class AcrelSession:
-    def __init__(self, tb_host: str, tb_port: int):
+    def __init__(self, tb_host: str, tb_port: int,
+                 min_interval: float = 30.0,
+                 heartbeat: float = 900.0,
+                 deadband_scale: float = 1.0):
         self.tb_host = tb_host
         self.tb_port = tb_port
+        self.min_interval = min_interval
+        self.heartbeat = heartbeat
+        self.deadband_scale = deadband_scale
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
@@ -400,6 +533,11 @@ class AcrelSession:
         login_done = False
         # Each connection gets its own ThingsBoard client (own token, own TCP connection)
         tb: ThingsBoardClient | None = None
+        # ...and its own filter state. It has to be local to handle(), not on
+        # self: one AcrelSession instance serves every connection, so state on
+        # self would mix meters from different gateways together. Side benefit:
+        # a reconnect resets the baseline and resends one full snapshot.
+        flt = TelemetryFilter(self.min_interval, self.heartbeat, self.deadband_scale)
 
         logger.info(f"[ACREL] New connection from {peer_str}")
 
@@ -497,11 +635,16 @@ class AcrelSession:
 
                         # -- /data/ -> forward to ThingsBoard -------------
                         elif "/data/" in topic and data_json:
-                            tb_payload = acrel_data_to_tb(data_json)
-                            meter = data_json.get("meterName", data_json.get("meterSN", "?"))
-                            logger.info(f"[BRIDGE] meter={meter!r}  -> ThingsBoard  {len(tb_payload)} fields")
-                            if tb:
-                                asyncio.create_task(tb.publish_telemetry(tb_payload))
+                            prefix, tb_payload = acrel_data_to_tb(data_json)
+                            kept = flt.filter(prefix, tb_payload)
+                            if not kept:
+                                logger.debug(f"[FILTER] meter={prefix!r}  no change -- skipped")
+                            elif tb:
+                                logger.info(
+                                    f"[BRIDGE] meter={prefix!r}  -> ThingsBoard  "
+                                    f"{len(kept)}/{len(tb_payload)} fields"
+                                )
+                                asyncio.create_task(tb.publish_telemetry(kept))
                             else:
                                 logger.warning(f"[BRIDGE] No TB client for {peer_str} -- telemetry dropped")
 
@@ -545,15 +688,26 @@ class AcrelSession:
 # ---------------------------------------------------------------------------
 
 class AcrelTBBridge:
-    def __init__(self, host: str, port: int, tb_host: str, tb_port: int):
+    def __init__(self, host: str, port: int, tb_host: str, tb_port: int,
+                 min_interval: float = 30.0,
+                 heartbeat: float = 900.0,
+                 deadband_scale: float = 1.0):
         self.host = host
         self.port = port
         self.tb_host = tb_host
         self.tb_port = tb_port
+        self.min_interval = min_interval
+        self.heartbeat = heartbeat
+        self.deadband_scale = deadband_scale
 
     async def run(self) -> None:
         # Each device connection creates its own ThingsBoardClient using device password as token
-        session = AcrelSession(self.tb_host, self.tb_port)
+        session = AcrelSession(
+            self.tb_host, self.tb_port,
+            min_interval=self.min_interval,
+            heartbeat=self.heartbeat,
+            deadband_scale=self.deadband_scale,
+        )
         server = await asyncio.start_server(session.handle, self.host, self.port)
         addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
         logger.info(f"[BRIDGE] Listening for Acrel Gateway on {addrs}")
@@ -573,6 +727,12 @@ def main() -> None:
     parser.add_argument("--tb-host",  default="43.228.86.252")
     parser.add_argument("--tb-port",  type=int, default=1883)
     parser.add_argument("--log",      default=None)
+    parser.add_argument("--min-interval", type=float, default=30.0,
+                        help="Minimum seconds between publishes per meter (0 = off)")
+    parser.add_argument("--heartbeat", type=float, default=900.0,
+                        help="Force a full resend every N seconds (0 = off)")
+    parser.add_argument("--deadband-scale", type=float, default=1.0,
+                        help="Multiplier on every deadband threshold (0 = send everything)")
     args = parser.parse_args()
 
     setup_logging(args.log)
@@ -580,6 +740,8 @@ def main() -> None:
     logger.info("  Acrel Gateway -> ThingsBoard Bridge")
     logger.info(f"  listen    : {args.host}:{args.port}")
     logger.info(f"  ThingsBoard: {args.tb_host}:{args.tb_port}")
+    logger.info(f"  filter    : min-interval={args.min_interval}s  "
+                f"heartbeat={args.heartbeat}s  deadband-scale={args.deadband_scale}")
     logger.info("=" * 60)
 
     bridge = AcrelTBBridge(
@@ -587,6 +749,9 @@ def main() -> None:
         port=args.port,
         tb_host=args.tb_host,
         tb_port=args.tb_port,
+        min_interval=args.min_interval,
+        heartbeat=args.heartbeat,
+        deadband_scale=args.deadband_scale,
     )
     try:
         asyncio.run(bridge.run())
