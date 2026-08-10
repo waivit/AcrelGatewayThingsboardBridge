@@ -19,6 +19,11 @@ Arguments:
     --tb-port   ThingsBoard MQTT port (default: 1883)
     --tb-token  ThingsBoard device access token [REQUIRED]
     --log       Optional log file path
+    --version   Print the git revision of this checkout and exit
+
+The startup banner records the git revision, PID and every filter setting, so
+a single grep on the log identifies exactly what the live process is running:
+    grep -a -A9 'Acrel Gateway -> ThingsBoard Bridge' app.log | tail -11
 
 Telemetry volume control (see TelemetryFilter):
     --min-interval    Min seconds between publishes per meter (default: 30)
@@ -33,7 +38,9 @@ import binascii
 import json
 import logging
 import logging.handlers
+import os
 import struct
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -59,6 +66,58 @@ def setup_logging(log_file: str | None = None) -> None:
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(logging.Formatter(LOG_FORMAT))
         logger.addHandler(fh)
+
+
+# ---------------------------------------------------------------------------
+# Build version
+# ---------------------------------------------------------------------------
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _git(*args: str) -> str:
+    """Run a git command in the repo dir; empty string if it fails for any reason."""
+    try:
+        out = subprocess.run(
+            ("git", "-C", REPO_DIR) + args,
+            capture_output=True, text=True, timeout=5,
+        )
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def get_version() -> str:
+    """
+    Identify the code this process is actually running, e.g.
+        2d6861a (master, 2026-08-10 18:10:00 +0700)
+
+    Logged into the startup banner so the running process reports its own
+    revision: 'git log' on the server only tells you what is checked out on
+    disk now, which drifts from the live process whenever a deploy pulls but
+    fails to restart. A '-dirty' suffix means uncommitted local edits.
+
+    Best effort -- git may be missing or the deploy may not be a checkout, so
+    fall back to reading .git/HEAD and finally to 'unknown'. Never fatal: the
+    bridge must start even when it cannot name itself.
+    """
+    rev = _git("describe", "--always", "--dirty", "--abbrev=7")
+    if rev:
+        branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+        when = _git("log", "-1", "--format=%cd", "--date=iso")
+        detail = ", ".join(x for x in (branch, when) if x)
+        return f"{rev} ({detail})" if detail else rev
+
+    # git unavailable -- read the ref by hand (no packed-refs support needed
+    # for a plain deploy checkout).
+    try:
+        head = open(os.path.join(REPO_DIR, ".git", "HEAD")).read().strip()
+        if head.startswith("ref: "):
+            ref_path = os.path.join(REPO_DIR, ".git", *head[5:].split("/"))
+            return open(ref_path).read().strip()[:7] + " (from .git/HEAD)"
+        return head[:7] + " (detached)"
+    except Exception:
+        return "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +780,9 @@ class AcrelTBBridge:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    version = get_version()
     parser = argparse.ArgumentParser(description="Acrel Gateway -> ThingsBoard Bridge")
+    parser.add_argument("--version", action="version", version=f"acrel-bridge {version}")
     parser.add_argument("--host",     default="0.0.0.0")
     parser.add_argument("--port",     type=int, default=1888)
     parser.add_argument("--tb-host",  default="43.228.86.252")
@@ -738,6 +799,8 @@ def main() -> None:
     setup_logging(args.log)
     logger.info("=" * 60)
     logger.info("  Acrel Gateway -> ThingsBoard Bridge")
+    logger.info(f"  version   : {version}")
+    logger.info(f"  pid       : {os.getpid()}")
     logger.info(f"  listen    : {args.host}:{args.port}")
     logger.info(f"  ThingsBoard: {args.tb_host}:{args.tb_port}")
     logger.info(f"  filter    : min-interval={args.min_interval}s  "
