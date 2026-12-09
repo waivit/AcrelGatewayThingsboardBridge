@@ -1,37 +1,36 @@
 #!/bin/bash
-# Deployment script: pull latest code and restart bridge process
+# Deployment script: pull latest code and rebuild/restart the bridge container.
+# The container uses restart: unless-stopped, so it also comes back by itself
+# after a crash or a server reboot.
 
-set -e
+set -euo pipefail
 
 DEPLOY_DIR="/opt/AcrelGatewayThingsboardBridge"
-LOG_FILE="$DEPLOY_DIR/app.log"
 PID_FILE="$DEPLOY_DIR/bridge.pid"
-PYTHON="$DEPLOY_DIR/.venv/bin/python"
 
 echo "[deploy] Pulling latest code..."
 cd "$DEPLOY_DIR"
-git pull origin master
+git pull --ff-only origin master
 
-# Install/update dependencies if requirements.txt exists
-if [ -f requirements.txt ]; then
-    "$PYTHON" -m pip install -r requirements.txt --quiet
-fi
-
-# Kill old process if running
+# One-time migration: stop the old nohup process if one is still running,
+# otherwise it keeps port 1888 and the container cannot bind it.
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE")
     if kill -0 "$OLD_PID" 2>/dev/null; then
-        echo "[deploy] Stopping old process (PID $OLD_PID)..."
+        echo "[deploy] Stopping legacy nohup process (PID $OLD_PID)..."
         kill "$OLD_PID"
         sleep 2
     fi
     rm -f "$PID_FILE"
 fi
 
-# Start new process with nohup
-echo "[deploy] Starting bridge..."
-nohup "$PYTHON" main.py --log "$LOG_FILE" > /dev/null 2>&1 &
-echo $! > "$PID_FILE"
+echo "[deploy] Building and starting container..."
+GIT_REV=$(git rev-parse --short=7 HEAD)
+export GIT_REV
+docker compose up -d --build --remove-orphans
 
-echo "[deploy] Bridge started (PID $(cat $PID_FILE))"
-echo "[deploy] Log: $LOG_FILE"
+# Remove the previous image left dangling by the rebuild (this app only).
+docker image prune -f --filter label=app=acrel-bridge > /dev/null
+
+echo "[deploy] Bridge running at revision $GIT_REV"
+echo "[deploy] Logs: docker logs -f acrel-bridge"

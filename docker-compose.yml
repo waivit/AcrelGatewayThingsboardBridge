@@ -1,0 +1,23 @@
+services:
+  acrel-bridge:
+    build:
+      context: .
+      args:
+        GIT_REV: ${GIT_REV:-unknown}
+    image: acrel-bridge:latest
+    container_name: acrel-bridge
+    # Comes back after a crash and after every server reboot.
+    restart: unless-stopped
+    # Python as PID 1 ignores SIGTERM; a tiny init forwards it so
+    # `docker stop` and reboots shut the bridge down at once.
+    init: true
+    # Host networking keeps behaviour identical to the old nohup process:
+    # the gateway still connects to <server>:1888, and the bridge reaches
+    # ThingsBoard on 43.228.86.252:1883 exactly as before.
+    network_mode: host
+    # Extra flags can be added with e.g. command: ["--min-interval", "10"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
